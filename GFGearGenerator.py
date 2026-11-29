@@ -798,22 +798,141 @@ def moveocc(x,y,z,occ):
     occ.transform2 = transform
 #Mueve el componente (por medio de la ocurrencia, el componente como tal no se puede mover)
 
-def moveAndRotateBevel(x,y,z,occ,aconico,rf):
-    """Function that moves and rotates a bevel gear to match its pair."""
-    app=adsk.core.Application.get()
-    ui=app.userInterface
-    design=app.activeProduct
-    rootComp=design.rootComponent
+def alignBevelPair(wheel_occ, pinion_occ, wheel_sketch, pinion_sketch,
+                   pinion_teeth):
+    """Place gears using the actual revolution axes and seed pitch lines."""
+    point = adsk.core.Point3D.create
+    vector = adsk.core.Vector3D.create
 
-    # pto1 = adsk.core.Point3D.create(x, y, z)
-    # pto2 = adsk.core.Point3D.create(x, y+10, z)
-    vec=adsk.core.Vector3D.create(0, 1, 0)
-    #vec2 = pto1.vectorTo(pto2)
-    transform=adsk.core.Matrix3D.create()
-    # transform.setToRotateTo(vec,vec2)
-    transform.setToRotation(-aconico,vec,adsk.core.Point3D.create((rf) / 10, 0, 0))
-    transform.translation=adsk.core.Vector3D.create(x,y,z)
-    occ.transform2 = transform
+    def local_endpoints(line):
+        # The lines are native to their components, not occurrence proxies.
+        # Convert sketch coordinates to component/model coordinates.
+        curve = line.geometry
+        sketch = line.parentSketch
+        return (sketch.sketchToModelSpace(curve.startPoint),
+                sketch.sketchToModelSpace(curve.endPoint))
+
+    def frame(geometry):
+        # sketchcon returns the revolution axis at [6] and pitch line at [3].
+        axis_start, axis_end = local_endpoints(geometry[6])
+        pitch_start, pitch_end = local_endpoints(geometry[3])
+        # The shared endpoint is the cone apex, irrespective of line direction.
+        candidates = [(a.distanceTo(p), a, b, q)
+                      for a, b in ((axis_start, axis_end), (axis_end, axis_start))
+                      for p, q in ((pitch_start, pitch_end), (pitch_end, pitch_start))]
+        error, apex, axis_base, pitch_point = min(candidates, key=lambda v: v[0])
+        if error > 1e-6:
+            raise RuntimeError('Bevel axis and pitch line do not share an apex.')
+        z = axis_base.vectorTo(apex)
+        if not z.normalize():
+            raise RuntimeError('Invalid bevel revolution axis.')
+        ray = apex.vectorTo(pitch_point)
+        axial = ray.dotProduct(z)
+        x = vector(ray.x - axial*z.x, ray.y - axial*z.y, ray.z - axial*z.z)
+        if not x.normalize():
+            raise RuntimeError('Invalid bevel pitch line.')
+        y = z.crossProduct(x)
+        y.normalize()
+        return apex, (x, y, z), -axial
+
+    wheel = frame(wheel_sketch)
+    pinion = frame(pinion_sketch)
+    # Wheel pitch-circle center at origin; common apex directly above it.
+    common_apex = point(0, 0, wheel[2])
+    wheel_target = (vector(1, 0, 0), vector(0, 1, 0), vector(0, 0, 1))
+    phase = mt.pi / pinion_teeth
+    c, s = mt.cos(phase), mt.sin(phase)
+    pinion_target = (vector(0, -s, -c), vector(0, -c, s), vector(-1, 0, 0))
+
+    app = adsk.core.Application.get()
+    design = adsk.fusion.Design.cast(app.activeProduct)
+
+    def pin_state(occ):
+        # Fusion only exposes Pin/isGrounded for supported occurrences.
+        # Reading it on a subcomponent can raise RuntimeError, not AttributeError.
+        try:
+            return occ.isGrounded
+        except RuntimeError as exc:
+            message = str(exc).lower()
+            if ('isgrounded property is not available' in message
+                    and 'sub component' in message):
+                return None  # Pin is not applicable in this assembly context.
+            raise
+
+    def release_grounding(occ, label):
+        # Ground-to-parent and Pin are separate constraints. Only access Pin
+        # where Fusion supports it; still release ground-to-parent on both gears.
+        grounded_to_parent = getattr(occ, 'isGroundToParent', False)
+        pinned = pin_state(occ)
+        app.log('Bevel {} before placement: groundToParent={}, pinned={}'
+                .format(label, grounded_to_parent, pinned))
+        if grounded_to_parent:
+            occ.isGroundToParent = False
+        if pinned is True:
+            occ.isGrounded = False
+        if getattr(occ, 'isGroundToParent', False) or pin_state(occ) is True:
+            raise RuntimeError('Could not unground the generated ' + label + '.')
+
+    def place(occ, source, target):
+        apex, axes, _ = source
+        # Explicit rigid transform R = target_basis * source_basis.T.
+        a = [v.asArray() for v in axes]
+        b = [v.asArray() for v in target]
+        r = [[sum(b[k][i]*a[k][j] for k in range(3))
+              for j in range(3)] for i in range(3)]
+        p = apex.asArray()
+        q = common_apex.asArray()
+        transform = adsk.core.Matrix3D.create()
+        for i in range(3):
+            for j in range(3):
+                transform.setCell(i, j, r[i][j])
+            transform.setCell(i, 3, q[i] - sum(r[i][j]*p[j] for j in range(3)))
+        if abs(transform.determinant - 1.0) > 1e-6:
+            raise RuntimeError('Invalid bevel placement rotation.')
+        occ.transform2 = transform
+        return transform
+
+    def verify(occ, source, target, requested, label):
+        applied = occ.transform2
+        apex = source[0].copy()
+        axis_tip = source[0].copy()
+        axis_tip.translateBy(source[1][2])
+        apex.transformBy(applied)
+        axis_tip.transformBy(applied)
+        axis = apex.vectorTo(axis_tip)
+        axis.normalize()
+        angle_error = mt.degrees(axis.angleTo(target[2]))
+        apex_error = apex.distanceTo(common_apex)*10
+        matrix_error = max(abs(applied.getCell(i, j) - requested.getCell(i, j))
+                           for i in range(4) for j in range(4))
+        diagnostic = ('{}: axis error={:.6f} deg, apex error={:.9f} mm, '
+                      'matrix error={:.9g}, groundToParent={}, pinned={}').format(
+                          label, angle_error, apex_error, matrix_error,
+                          getattr(occ, 'isGroundToParent', False), pin_state(occ))
+        app.log('Bevel ' + diagnostic)
+        valid = angle_error < 0.01 and apex_error < 0.0001 and matrix_error < 1e-5
+        return apex, axis, valid, diagnostic
+
+    release_grounding(wheel_occ, 'wheel')
+    release_grounding(pinion_occ, 'pinion')
+    wheel_transform = place(wheel_occ, wheel, wheel_target)
+    pinion_transform = place(pinion_occ, pinion, pinion_target)
+    if design.snapshots.hasPendingSnapshot:
+        design.snapshots.add()
+    wa, wz, wok, wd = verify(wheel_occ, wheel, wheel_target, wheel_transform, 'wheel')
+    pa, pz, pok, pd = verify(pinion_occ, pinion, pinion_target, pinion_transform, 'pinion')
+    angle = mt.degrees(wz.angleTo(pz))
+    separation = wa.distanceTo(pa)*10
+    summary = ('Bevel alignment: shaft angle = {:.6f} deg; '
+               'apex separation = {:.9f} mm').format(angle, separation)
+    app.log(summary)
+    if not (wok and pok):
+        # Do not abort the command or leave a gear hidden for a placement error.
+        return ('Fusion did not retain the requested bevel placement.\n'
+                + wd + '\n' + pd + '\n' + summary)
+    return None
+
+
 
 def moveLastComponentBody(x, y, z, component):
     app=adsk.core.Application.get()
@@ -2813,6 +2932,7 @@ class cmdDef8OKButtonPressedEventHandler(adsk.core.CommandEventHandler):
         root = design.activeComponent
 
         nuOfOps = design.timeline.count
+        timeline_started_at_end = design.timeline.markerPosition == nuOfOps
         occ = root.occurrences.addNewComponent(adsk.core.Matrix3D.create())
         newComp = occ.component
         hb=hidebodies(newComp)
@@ -2858,7 +2978,6 @@ class cmdDef8OKButtonPressedEventHandler(adsk.core.CommandEventHandler):
             ra=list3[7]
             rp=m*z/2
             rp2=m*z2/2
-            aconico=mt.atan(z/z2)
             s=sketchcon(x,y,x2,y2,z,z2,rp,rp2,rf,ra,Ttda,m,aok, newComp)
             esq = rootComp.sketches.item(rootComp.sketches.count - 3)
             prof = esq.profiles.item(0)
@@ -2880,12 +2999,6 @@ class cmdDef8OKButtonPressedEventHandler(adsk.core.CommandEventHandler):
             ra4=list4[7]
             rp4=m*z/2
 
-            #rotates bevel gear to 90 deg, needs further math to correctly assemble
-            #moveAndRotateBevel(-rf*mt.cos(aconico+mt.pi/2)/10 + (ra+ra4*1)/10,0,(-rf*mt.sin(aconico+mt.pi/2)/10) + 2*(rp-1.25*m*mt.cos(aconico))/10 + 2.25*mt.cos(aconico)*m/10,occ,aconico+mt.pi/2,rf)
-            
-            moveAndRotateBevel((ra4+ra)/10+((rp-1.25*m*mt.cos(aconico))-rf*mt.cos(aconico))/10 ,0,1*(-rf*mt.sin(aconico)/10),occ,aconico,rf)
-            # save movement of component
-            design.snapshots.add()
             # hide bevel gear
             occ.component.bRepBodies.item(0).isVisible=False
 
@@ -2893,7 +3006,6 @@ class cmdDef8OKButtonPressedEventHandler(adsk.core.CommandEventHandler):
             newComp2 = occ2.component
 
             rp24=m*z2/2
-            aconico4=mt.atan(z2/z)
             s4=sketchcon(x4,y4,x24,y24,z2,z,rp24,rp4,rf4,ra4,Ttda4,m,aok4, newComp2)
             esq = newComp2.sketches.item(newComp2.sketches.count - 3)
             prof = esq.profiles.item(0)
@@ -2903,13 +3015,34 @@ class cmdDef8OKButtonPressedEventHandler(adsk.core.CommandEventHandler):
             combine(z2, newComp2)
             rev(s4[7],s4[6], newComp2,'Cut')
             rev(s4[8],s4[6], newComp2, 'Cut')
-            rotcon(rf4,aconico4, occ2)
-            # save rotation of component
-            design.snapshots.add()
-            fichatecnica(aaok,False,False,True,False,False,textmodule,ap,z,0,0,z2,0,0, newComp2)
-            htl(design.timeline.count - nuOfOps)
-            # show bevel gear
+            # Assemble both finished components using their shared cone apex.
+            # Restore visibility before checking placement so an error cannot
+            # leave the wheel hidden.
             occ.component.bRepBodies.item(0).isVisible=True
+            fichatecnica(aaok,False,False,True,False,False,textmodule,ap,z,0,0,z2,0,0, newComp2)
+            # Group the geometry before changing occurrence grounding or taking
+            # a placement snapshot. Grouping is optional, not part of meshing.
+            timeline = design.timeline
+            if timeline_started_at_end:
+                try:
+                    if timeline.markerPosition != timeline.count:
+                        timeline.moveToEnd()
+                    if timeline.markerPosition == timeline.count and timeline.count > nuOfOps:
+                        group = timeline.timelineGroups.add(nuOfOps, timeline.count - 1)
+                        if group is None:
+                            app.log('Bevel: timeline grouping returned no group.')
+                    else:
+                        app.log('Bevel: timeline grouping skipped; timeline not ready.')
+                except RuntimeError as exc:
+                    if 'rolled back features not allowed' not in str(exc).lower():
+                        raise
+                    app.log('Bevel: timeline grouping skipped: ' + str(exc))
+            else:
+                app.log('Bevel: timeline grouping skipped; original history was rolled back.')
+            placement_warning = alignBevelPair(occ, occ2, s, s4, z2)
+            app.activeViewport.fit()
+            if placement_warning:
+                ui.messageBox(placement_warning)
         except:
             if ui:
                 ui.messageBox('Failed:\n{}'.format(traceback.format_exc()))
