@@ -847,19 +847,30 @@ def alignBevelPair(wheel_occ, pinion_occ, wheel_sketch, pinion_sketch,
     app = adsk.core.Application.get()
     design = adsk.fusion.Design.cast(app.activeProduct)
 
+    def pin_state(occ):
+        # Fusion only exposes Pin/isGrounded for supported occurrences.
+        # Reading it on a subcomponent can raise RuntimeError, not AttributeError.
+        try:
+            return occ.isGrounded
+        except RuntimeError as exc:
+            message = str(exc).lower()
+            if ('isgrounded property is not available' in message
+                    and 'sub component' in message):
+                return None  # Pin is not applicable in this assembly context.
+            raise
+
     def release_grounding(occ, label):
-        # Recent Fusion releases automatically ground the first component
-        # to its parent. Ground-to-parent is different from Pin/isGrounded.
-        # Only release grounding on the two components we just generated.
+        # Ground-to-parent and Pin are separate constraints. Only access Pin
+        # where Fusion supports it; still release ground-to-parent on both gears.
         grounded_to_parent = getattr(occ, 'isGroundToParent', False)
-        pinned = occ.isGrounded
+        pinned = pin_state(occ)
         app.log('Bevel {} before placement: groundToParent={}, pinned={}'
                 .format(label, grounded_to_parent, pinned))
         if grounded_to_parent:
             occ.isGroundToParent = False
-        if occ.isGrounded:
+        if pinned is True:
             occ.isGrounded = False
-        if getattr(occ, 'isGroundToParent', False) or occ.isGrounded:
+        if getattr(occ, 'isGroundToParent', False) or pin_state(occ) is True:
             raise RuntimeError('Could not unground the generated ' + label + '.')
 
     def place(occ, source, target):
@@ -897,7 +908,7 @@ def alignBevelPair(wheel_occ, pinion_occ, wheel_sketch, pinion_sketch,
         diagnostic = ('{}: axis error={:.6f} deg, apex error={:.9f} mm, '
                       'matrix error={:.9g}, groundToParent={}, pinned={}').format(
                           label, angle_error, apex_error, matrix_error,
-                          getattr(occ, 'isGroundToParent', False), occ.isGrounded)
+                          getattr(occ, 'isGroundToParent', False), pin_state(occ))
         app.log('Bevel ' + diagnostic)
         valid = angle_error < 0.01 and apex_error < 0.0001 and matrix_error < 1e-5
         return apex, axis, valid, diagnostic
@@ -2921,6 +2932,7 @@ class cmdDef8OKButtonPressedEventHandler(adsk.core.CommandEventHandler):
         root = design.activeComponent
 
         nuOfOps = design.timeline.count
+        timeline_started_at_end = design.timeline.markerPosition == nuOfOps
         occ = root.occurrences.addNewComponent(adsk.core.Matrix3D.create())
         newComp = occ.component
         hb=hidebodies(newComp)
@@ -3007,9 +3019,27 @@ class cmdDef8OKButtonPressedEventHandler(adsk.core.CommandEventHandler):
             # Restore visibility before checking placement so an error cannot
             # leave the wheel hidden.
             occ.component.bRepBodies.item(0).isVisible=True
-            placement_warning = alignBevelPair(occ, occ2, s, s4, z2)
             fichatecnica(aaok,False,False,True,False,False,textmodule,ap,z,0,0,z2,0,0, newComp2)
-            htl(design.timeline.count - nuOfOps)
+            # Group the geometry before changing occurrence grounding or taking
+            # a placement snapshot. Grouping is optional, not part of meshing.
+            timeline = design.timeline
+            if timeline_started_at_end:
+                try:
+                    if timeline.markerPosition != timeline.count:
+                        timeline.moveToEnd()
+                    if timeline.markerPosition == timeline.count and timeline.count > nuOfOps:
+                        group = timeline.timelineGroups.add(nuOfOps, timeline.count - 1)
+                        if group is None:
+                            app.log('Bevel: timeline grouping returned no group.')
+                    else:
+                        app.log('Bevel: timeline grouping skipped; timeline not ready.')
+                except RuntimeError as exc:
+                    if 'rolled back features not allowed' not in str(exc).lower():
+                        raise
+                    app.log('Bevel: timeline grouping skipped: ' + str(exc))
+            else:
+                app.log('Bevel: timeline grouping skipped; original history was rolled back.')
+            placement_warning = alignBevelPair(occ, occ2, s, s4, z2)
             app.activeViewport.fit()
             if placement_warning:
                 ui.messageBox(placement_warning)
